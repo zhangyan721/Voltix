@@ -52,6 +52,7 @@ BRANDS: Dict[int, str] = {
     0x3554: "Compx",
     0x260D: "Compx",
     0x1D57: "英菲克",
+    0x374A: "瓦尔基里",
 }
 
 # 产品字符串里出现这些词时，直接用品牌名覆盖 VID 推断
@@ -96,6 +97,8 @@ _BRAND_WORDS = (
     ("iqunix", "IQUNIX"),
     ("zowie", "ZOWIE"),
     ("vaxee", "VAXEE"),
+    ("valkyrie", "瓦尔基里"),
+    ("vk ", "瓦尔基里"),
     ("pulsar", "Pulsar"),
     ("lamzu", "LAMZU"),
     ("ninjutso", "Ninjutso"),
@@ -228,6 +231,139 @@ def send_feature(dev, payload: bytes) -> bool:
         return dev.send_feature_report(bytes(payload)) >= 0
     except Exception:  # noqa: BLE001
         return False
+
+
+# ----------------------------------------------------------------------
+# 标准 HID 电量：0x06/0x20（Battery Strength）与 0x85/0x65（Absolute SOC）
+# ----------------------------------------------------------------------
+_BATTERY_USAGE_PAGES = (0x06, 0x85)
+_BATTERY_USAGES = (0x20, 0x65)
+
+
+def _signed(value: int, size: int) -> int:
+    if 0 < size <= 4 and value & (1 << (size * 8 - 1)):
+        return value - (1 << (size * 8))
+    return value
+
+
+def parse_battery_reports(data: bytes) -> List[dict]:
+    """从 HID 报告描述符里找出标准电量字段所在的报告与位偏移。
+
+    返回项的键：report_type（input/feature）、report_id、bit_offset、
+    bit_size、logical_min、logical_max。解析失败时返回空列表，不影响调用方。
+    """
+    out: List[dict] = []
+    if not data:
+        return out
+    page = report_id = bit_size = report_count = 0
+    logical_min = logical_max = 0
+    usages: List[tuple[int, int]] = []
+    usage_range: Optional[tuple[int, int, int]] = None
+    offsets: Dict[tuple[int, int], int] = {}
+    i = 0
+    while i < len(data):
+        prefix = data[i]
+        i += 1
+        if prefix == 0xFE:                       # long item
+            if i >= len(data):
+                break
+            size = data[i]
+            i += 1 + size + 2
+            continue
+        size = prefix & 0x03
+        size = 4 if size == 3 else size
+        if i + size > len(data):
+            break
+        value = int.from_bytes(data[i:i + size], "little")
+        i += size
+        tag = (prefix >> 4) & 0x0F
+        typ = (prefix >> 2) & 0x03          # 0 main / 1 global / 2 local
+        if typ == 1:                             # Global（tag 为 4 位编号）
+            if tag == 0x00:                      # Usage Page
+                page = value
+            elif tag == 0x08:                    # Report ID
+                report_id = value
+            elif tag == 0x07:                    # Report Size
+                bit_size = value
+            elif tag == 0x09:                    # Report Count
+                report_count = value
+            elif tag == 0x01:                    # Logical Minimum
+                logical_min = _signed(value, size)
+            elif tag == 0x02:                    # Logical Maximum
+                logical_max = _signed(value, size)
+        elif typ == 2:                           # Local
+            if tag == 0x00:                      # Usage
+                usages.append((page, value))
+            elif tag == 0x01:                    # Usage Minimum
+                usage_range = (page, value, value)
+            elif tag == 0x02 and usage_range is not None:  # Usage Maximum
+                usage_range = (usage_range[0], usage_range[1], value)
+        elif typ == 0:                           # Main item
+            if tag in (0x08, 0x09, 0x0B):        # Input / Output / Feature
+                key = (tag, report_id)
+                offset = offsets.get(key, 0)
+                hit = any(p in _BATTERY_USAGE_PAGES and u in _BATTERY_USAGES
+                          for p, u in usages)
+                if usage_range is not None and usage_range[0] in _BATTERY_USAGE_PAGES:
+                    wanted = 0x20 if usage_range[0] == 0x06 else 0x65
+                    hit = hit or usage_range[1] <= wanted <= usage_range[2]
+                if hit and tag in (0x08, 0x0B):
+                    out.append({
+                        "report_type": "feature" if tag == 0x0B else "input",
+                        "report_id": report_id,
+                        "bit_offset": offset,
+                        "bit_size": bit_size,
+                        "logical_min": logical_min,
+                        "logical_max": logical_max,
+                    })
+                offsets[key] = offset + max(0, bit_size) * max(0, report_count)
+            usages = []
+            usage_range = None
+    return out
+
+
+def read_standard_battery(dev) -> Optional[int]:
+    """读取标准电量 usage；设备没有声明或读数无效时返回 None。"""
+    if dev is None:
+        return None
+    try:
+        descriptor = bytes(dev.get_report_descriptor() or b"")
+    except Exception:  # noqa: BLE001
+        return None
+    for cap in parse_battery_reports(descriptor):
+        n = cap["bit_size"]
+        off = cap["bit_offset"]
+        if n <= 0 or n > 32:
+            continue
+        length = max(9, (off + n) // 8 + 1)
+        try:
+            if cap["report_type"] == "feature":
+                report = get_feature(dev, cap["report_id"], length)
+            elif hasattr(dev, "get_input_report"):
+                data = dev.get_input_report(cap["report_id"], length)
+                report = bytes(data) if data else None
+            else:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        if not report:
+            continue
+        start = 1 + off // 8          # hidapi 返回的第一个字节是 report id
+        span = ((off % 8) + n + 7) // 8
+        if len(report) < start + span:
+            continue
+        chunk = int.from_bytes(report[start:start + span], "little")
+        raw = (chunk >> (off % 8)) & ((1 << n) - 1)
+        low, high = cap["logical_min"], cap["logical_max"]
+        if low == high:
+            continue
+        if low >= 0 and high <= 100:
+            percent = raw
+        else:
+            percent = int(round((raw - low) * 100.0 / (high - low)))
+        if 0 <= percent <= 100:
+            return percent
+    return None
 
 
 # ----------------------------------------------------------------------

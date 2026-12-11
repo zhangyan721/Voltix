@@ -20,7 +20,7 @@ Windows 11 系统托盘里的一块「外设电量仪表盘」：鼠标、键盘
 - 罗技无线设备：HID++ 2.0 直读接收器（Unifying / Bolt / Lightspeed）下与蓝牙直连的设备电量，
   自动读出真实型号（如 `G502 X PLUS`）、充电状态；已适配 Lightspeed 接收器「短/长报告分离到两个 HID 集合」的坑
 - 其它品牌无线鼠标：按品牌协议直读 2.4G 接收器电量，已适配
-  **雷蛇 / 雷柏 / HyperX / VAXEE / Compx（Zaopin、Kysona 等）/ 英菲克** 六套协议，
+  **VK（瓦尔基里）/ 雷蛇 / 雷柏 / HyperX / VAXEE / Compx（Zaopin、Kysona 等）/ 英菲克** 七套协议，
   只发只读查询，不写配置、不改 DPI、不碰灯光
 - 本机电池：笔记本内置电池也作为一张卡片，显示充电状态与剩余时间
 - 多数据源去重合并：同一只鼠标同时走蓝牙和接收器时只显示一条，某个数据源失败不影响其它设备
@@ -77,7 +77,7 @@ python -m pip install hidapi
 
 ### 2. 安装（推荐）
 
-双击 **`dist\Voltix-Setup-1.1.1.exe`**，按向导走完：
+双击 **`dist\Voltix-Setup-1.1.2.exe`**，按向导走完：
 
 ![安装向导](assets/setup_wizard.png)
 
@@ -185,6 +185,7 @@ pythonw run.pyw
 | `bluetooth` | WinRT `DeviceInformation` + GATT 电池服务（含 `0x2BED` 充电状态） | 已配对且支持电量上报的蓝牙 / BLE 外设，**不限品牌** |
 | `hidpp` | HID++ 2.0（hidapi） | 罗技接收器（Unifying / Bolt / Lightspeed）下的设备与蓝牙直连设备 |
 | `vendor` | 品牌厂商 HID 协议（hidapi，只读） | 见下方品牌表 |
+| `hid` | 通用 HID 回退 | 声明标准电量 usage（`0x06/0x20`、`0x85/0x65`）的读百分比；其余设备显示「未知电量」，不再整体消失 |
 | `system` | `GetSystemPowerStatus` | 笔记本内置电池 |
 | `demo` | 本地模拟 | 仅演示模式 |
 
@@ -199,10 +200,14 @@ pythonw run.pyw
 | VAXEE | `3057` | `FF05:0001` feature `0x0E` | cmd `0x0B` 电量（5% 步进）/ `0x10` 充电 |
 | Compx（Zaopin / Kysona…） | `3554` `260D` | `FF02:0002`，report `0x08` | 先 `0x03` 唤醒再 `0x04` 取电量，带 XOR 校验 |
 | 英菲克（Xenta 芯片） | `1D57` | usage `000A:0000` | 被动上报，report `0x03` |
+| VK（瓦尔基里 M5 / 87 系列） | `374A` | 厂商集合 `FFFF:0002` | feature `0xF7` 查询，回帧 `resp[2]` 键盘电量 / `resp[3]` 鼠标电量，`resp[4]` / `resp[5]` 为在线状态 |
 
 不在表里的品牌，只要走蓝牙（BLE）就能通过标准 GATT 电池服务读到；
 2.4G 接收器用的是各家私有协议，需要按型号补一套插件——见 `voltix/core/providers/vendors.py`，
 新增一个 `Protocol` 子类即可，驱动、去重、退避、诊断都不用改。
+
+没有命中具体协议的有线 / 无线 HID 键鼠也会出现在面板里：声明了标准电量 usage 的
+直接读百分比，其余显示「—」，不会再因为「读不到电量」而整台设备不显示。
 
 电量读取全部在后台线程串行执行，不会卡住界面；GATT 读取失败会退避 3 分钟，
 期间沿用上一次的数值；品牌协议连续 3 次读不到会释放句柄，3 分钟后再试，
@@ -218,7 +223,7 @@ Voltix 只围绕「电量」读这几样东西：
 | --- | --- |
 | 蓝牙外设的电池服务（GATT `0x180F` / `0x2A19`，充电状态 `0x2BED`） | 剩余电量、是否充电 |
 | 罗技 HID++ 电量寄存器（`0x1004` / `0x1000`） | 剩余电量、是否充电 |
-| 第三方品牌接收器的**只读**电量查询（雷蛇 / 雷柏 / HyperX / VAXEE / Compx / 英菲克） | 剩余电量、是否充电 |
+| 第三方品牌接收器的**只读**电量查询（VK / 雷蛇 / 雷柏 / HyperX / VAXEE / Compx / 英菲克） | 剩余电量、是否充电 |
 | 本机电池状态（`GetSystemPowerStatus`） | 笔记本电量与充电状态 |
 | 设备名称与连接方式 | 在列表里区分不同外设 |
 
@@ -328,9 +333,9 @@ python run.pyw --hidscan hid.json
 **非罗技的无线鼠标没出现？**
 
 1. 先用蓝牙连一次——BLE 走标准 GATT 电池服务，几乎不挑品牌；
-2. 2.4G 接收器用的是各家私有协议，目前覆盖 **雷蛇 / 雷柏 / HyperX / VAXEE / Compx（Zaopin、Kysona 等）/ 英菲克**，
-   其它品牌暂时只能走蓝牙；
-3. 想加新品牌，跑一次全量探测并保留 `hid.json`，里面能看出设备用了哪个厂商集合、哪条报告带电量：
+2. 2.4G 接收器用的是各家私有协议，目前覆盖 **VK / 雷蛇 / 雷柏 / HyperX / VAXEE / Compx（Zaopin、Kysona 等）/ 英菲克**；
+3. 其它 HID 键鼠现在也会显示为一张「未知电量」卡片；如果设备声明了标准电量 usage，
+   会直接显示百分比。想加新品牌的私有协议，跑一次全量探测并保留 `hid.json`：
 
 ```bat
 python run.pyw --hidscan hid.json
@@ -362,7 +367,7 @@ python run.pyw --hidscan hid.json
 在搜索框输入 `Voltix`。安装信息登记在当前用户下，列表里可能显示「仅当前用户」，属正常现象。
 
 **换一台电脑要带什么？**
-只带 `Voltix-Setup-1.1.1.exe` 一个文件即可，安装包已包含 Python 运行时与全部依赖。
+只带 `Voltix-Setup-1.1.2.exe` 一个文件即可，安装包已包含 Python 运行时与全部依赖。
 配置和电量历史在 `%APPDATA%\Voltix`，属于本机数据，不会跟随安装包。
 
 ---

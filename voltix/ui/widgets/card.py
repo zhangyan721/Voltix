@@ -168,6 +168,7 @@ class DeviceCard(QWidget):
                 "bluetooth": "WinRT GATT 电池服务",
                 "hidpp": "Logitech HID++ 2.0" + ("（接收器）" if d.extra.get("receiver") else ""),
                 "vendor": "厂商 HID 协议" + (f"（{d.extra.get('protocol')}）" if d.extra.get("protocol") else ""),
+                "hid": "HID 输入设备" + (f"（{d.extra.get('protocol')}）" if d.extra.get("protocol") else ""),
                 "system": "Windows 电源状态",
                 "demo": "演示数据",
             }.get(d.source, d.source),

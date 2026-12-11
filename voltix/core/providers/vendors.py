@@ -11,10 +11,12 @@ HID 厂商集合里用私有帧格式上报。这里把「怎么问、怎么解�
   · VAXEE  —— 64 字节 feature report 0x0E，0x0B 问电量、0x10 问充电（5% 步进）
   · Kysona —— Compx 8K 接收器，report 0x08，先 0x03 唤醒再 0x04 取电量
   · 英菲克 —— Xenta 芯片被动上报，report 0x03，第 3 字节状态、第 4 字节电量
+  · VK     —— 接收器 feature report 0xF7，回帧同时带鼠标/键盘电量与在线状态
 
-这些帧格式来自 OpenRazer、Rapoo Hub、OpenMouse、mouse-battery-monitor 等
-公开逆向资料，多数未在本机硬件上验证过，因此读取失败时只会静默跳过，
-不会把猜测值显示给用户。
+这些帧格式来自 OpenRazer、Rapoo Hub、OpenMouse、VkM5BatteryTray 等公开
+逆向资料，只发只读查询。没有命中具体协议的设备会走通用回退：声明了
+标准电量 usage（0x06/0x20、0x85/0x65）的读百分比，其余照样显示为
+一张「未知电量」卡片，不再整台设备消失。
 """
 
 from __future__ import annotations
@@ -36,12 +38,14 @@ log = logging.getLogger(__name__)
 # ----------------------------------------------------------------------
 @dataclass
 class Sample:
-    """一次成功读取的结果。"""
+    """一次成功读取的结果。percent=None 表示设备已识别但没有电量数据。"""
 
-    percent: int
+    percent: Optional[int]
     charging: Optional[bool] = None
     name: str = ""
     extra: dict = field(default_factory=dict)
+    kind: Optional[Kind] = None
+    brand: str = ""
 
 
 class Protocol:
@@ -416,6 +420,95 @@ class XentaProtocol(Protocol):
         return None
 
 
+# ----------------------------------------------------------------------
+# 瓦尔基里 VK：接收器 0xF7 状态查询
+# ----------------------------------------------------------------------
+class VkProtocol(Protocol):
+    key = "vk"
+    brand = "瓦尔基里"
+    vids = (0x374A,)
+    _REQ = bytes([0x00, 0xF7]) + bytes(63)
+    _LEN = 65
+
+    def match(self, info: dict) -> bool:
+        return (int(info.get("vendor_id") or 0) in self.vids
+                and hidio.usage_page(info) == 0xFFFF
+                and hidio.usage(info) == 0x0002)
+
+    def read(self, dev, info: dict, first: bool) -> Optional[Sample]:
+        if not hidio.send_feature(dev, self._REQ):
+            return None
+        hidio.wait(15)
+        resp = hidio.get_feature(dev, 0x00, self._LEN)
+        if not resp or len(resp) < 10:
+            return None
+        kb, ms = resp[2], resp[3]
+        kb_online, ms_online = resp[4] == 0, resp[5] == 0
+        product = (info.get("product_string") or "").lower()
+        want_kb = any(word in product for word in ("keyboard", "87", "99", "max"))
+        candidates = []
+        if want_kb:
+            candidates.append((kb_online, kb, Kind.KEYBOARD, "VK 无线键盘"))
+        candidates.append((ms_online, ms, Kind.MOUSE, "VK 无线鼠标"))
+        if not want_kb:
+            candidates.append((kb_online, kb, Kind.KEYBOARD, "VK 无线键盘"))
+
+        chosen = next((c for c in candidates if c[0] and 0 < c[1] <= 100), None)
+        if chosen is None:
+            chosen = next((c for c in candidates if 0 < c[1] <= 100), None)
+        if chosen is None:
+            chosen = candidates[0]
+        online, pct, kind, fallback = chosen
+        return Sample(
+            percent=pct if 0 < pct <= 100 else None,
+            charging=None,
+            name=self._product_name(info, fallback),
+            kind=kind,
+            brand=self.brand,
+            extra={
+                "protocol": self.key,
+                "online": online,
+                "target": resp[7],
+                "rf_boot": bool(resp[9]),
+            },
+        )
+
+
+# ----------------------------------------------------------------------
+# 通用回退：任何 HID 输入设备都先显示出来；声明了标准电量 usage 的读百分比
+# ----------------------------------------------------------------------
+class GenericHidProtocol(Protocol):
+    key = "hid"
+    brand = ""
+
+    def match(self, info: dict) -> bool:
+        page, u = hidio.usage_page(info), hidio.usage(info)
+        if page == 0x01:
+            return u in (0x02, 0x04, 0x05, 0x06)
+        return page in (0x0C, 0x80) or page >= 0xFF00
+
+    def read(self, dev, info: dict, first: bool) -> Optional[Sample]:
+        percent = hidio.read_standard_battery(dev)
+        page, u = hidio.usage_page(info), hidio.usage(info)
+        if page == 0x01 and u == 0x06:
+            kind: Kind = Kind.KEYBOARD
+        elif page == 0x01 and u == 0x02:
+            kind = Kind.MOUSE
+        elif page == 0x01 and u in (0x04, 0x05):
+            kind = Kind.GAMEPAD
+        else:
+            kind = guess_kind((info.get("product_string") or ""))
+        product = (info.get("product_string") or "").strip()
+        name = product or f"HID 设备 {hidio.vid_pid(info)}"
+        return Sample(
+            percent=percent,
+            name=name,
+            kind=kind or Kind.UNKNOWN,
+            brand=hidio.brand_name(info),
+            extra={"protocol": "hid-standard" if percent is not None else "hid-info"},
+        )
+
+
 PROTOCOLS: Tuple[Protocol, ...] = (
     RazerProtocol(),
     RapooProtocol(),
@@ -423,7 +516,10 @@ PROTOCOLS: Tuple[Protocol, ...] = (
     VaxeeProtocol(),
     KysonaProtocol(),
     XentaProtocol(),
+    VkProtocol(),
 )
+
+GENERIC_PROTOCOL = GenericHidProtocol()
 
 # ----------------------------------------------------------------------
 # 驱动
@@ -447,8 +543,9 @@ class VendorHidProvider(Provider):
     RESCAN_IDLE = 120.0      # 没设备时的重扫间隔
     RETRY_AFTER = 180.0      # 掉线设备的冷却
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, exclude_vids: tuple[int, ...] = ()) -> None:
         self.enabled = enabled
+        self._exclude_vids = tuple(exclude_vids)
         self._claims: Dict[str, _Claim] = {}
         self._blocked: Dict[str, float] = {}
         self._scanned = 0.0
@@ -459,7 +556,7 @@ class VendorHidProvider(Provider):
 
     # ------------------------------------------------------------- 发现
     @staticmethod
-    def _protocol_for(info: dict) -> Optional[Protocol]:
+    def _specific_protocol(info: dict) -> Optional[Protocol]:
         for proto in PROTOCOLS:
             try:
                 if proto.match(info):
@@ -467,6 +564,37 @@ class VendorHidProvider(Provider):
             except Exception:  # noqa: BLE001
                 continue
         return None
+
+    @classmethod
+    def _protocol_for(cls, info: dict) -> Optional[Protocol]:
+        proto = cls._specific_protocol(info)
+        if proto is not None:
+            return proto
+        return GENERIC_PROTOCOL if GENERIC_PROTOCOL.match(info) else None
+
+    @staticmethod
+    def _vid_pid(info: dict) -> tuple[int, int]:
+        return (int(info.get("vendor_id") or 0), int(info.get("product_id") or 0))
+
+    def _claim_device(self, info: dict, key: str, proto: Protocol, now: float) -> bool:
+        dev = hidio.open_path(info.get("path"))
+        if dev is None:
+            self._blocked[key] = now + self.RETRY_AFTER
+            return False
+        claim = _Claim(proto, info)
+        claim.dev = dev
+        try:
+            sample = proto.read(dev, info, True)
+        except Exception:  # noqa: BLE001
+            sample = None
+        if sample is None:
+            hidio.close_device(dev)
+            self._blocked[key] = now + self.RETRY_AFTER
+            return False
+        claim.last = sample
+        claim.first = False
+        self._claims[key] = claim
+        return True
 
     def _discover(self) -> None:
         infos = hidio.enumerate_devices()
@@ -477,35 +605,46 @@ class VendorHidProvider(Provider):
                 hidio.close_device(self._claims.pop(key).dev)
 
         now = time.time()
-        seen: set[str] = set()
+        specific_vp = {self._vid_pid(c.info) for c in self._claims.values()
+                       if c.protocol is not GENERIC_PROTOCOL}
+        generic_vp = {self._vid_pid(c.info) for c in self._claims.values()
+                      if c.protocol is GENERIC_PROTOCOL}
+
+        # 先让具体协议认领，剩下的输入设备再走通用回退，避免同一台设备出两张卡片
         for info in infos:
             key = hidio.path_key(info)
-            if key in self._claims:
-                seen.add(key)
+            if key in self._claims or self._blocked.get(key, 0) > now:
                 continue
-            if self._blocked.get(key, 0) > now:
+            vp = self._vid_pid(info)
+            if vp[0] in self._exclude_vids:
                 continue
-            proto = self._protocol_for(info)
+            proto = self._specific_protocol(info)
             if proto is None:
                 continue
-            dev = hidio.open_path(info.get("path"))
-            if dev is None:
-                self._blocked[key] = now + self.RETRY_AFTER
+            if self._claim_device(info, key, proto, now):
+                specific_vp.add(vp)
+
+        def priority(info: dict) -> int:
+            page, u = hidio.usage_page(info), hidio.usage(info)
+            if page == 0x01 and u == 0x06:
+                return 0
+            if page == 0x01 and u == 0x02:
+                return 1
+            if page == 0x0C:
+                return 2
+            return 3
+
+        for info in sorted(infos, key=priority):
+            key = hidio.path_key(info)
+            if key in self._claims or self._blocked.get(key, 0) > now:
                 continue
-            claim = _Claim(proto, info)
-            claim.dev = dev
-            try:
-                sample = proto.read(dev, info, True)
-            except Exception:  # noqa: BLE001
-                sample = None
-            if sample is None:
-                hidio.close_device(dev)
-                self._blocked[key] = now + self.RETRY_AFTER
+            vp = self._vid_pid(info)
+            if vp[0] in self._exclude_vids or vp in specific_vp or vp in generic_vp:
                 continue
-            claim.last = sample
-            claim.first = False
-            self._claims[key] = claim
-            seen.add(key)
+            if not GENERIC_PROTOCOL.match(info):
+                continue
+            if self._claim_device(info, key, GENERIC_PROTOCOL, now):
+                generic_vp.add(vp)
         self._scanned = now
 
     # ------------------------------------------------------------- 轮询
@@ -529,8 +668,8 @@ class VendorHidProvider(Provider):
                 sample = claim.protocol.read(claim.dev, claim.info, claim.first)
             except Exception:  # noqa: BLE001
                 sample = None
-            connected = sample is not None
-            if sample is None:
+            read_ok = sample is not None
+            if not read_ok:
                 claim.fails += 1
                 if claim.fails >= 3:
                     hidio.close_device(claim.dev)
@@ -544,17 +683,24 @@ class VendorHidProvider(Provider):
                 claim.last = sample
             if sample is None:
                 continue
-            name = sample.name or hidio.brand_name(claim.info) or "无线鼠标"
+            name = sample.name or hidio.brand_name(claim.info) or "无线设备"
+            kind = sample.kind or guess_kind(name)
+            if kind == Kind.UNKNOWN and claim.protocol is not GENERIC_PROTOCOL:
+                kind = Kind.MOUSE
+            vp = self._vid_pid(claim.info)
+            generic = claim.protocol is GENERIC_PROTOCOL
+            did = (f"hid:{vp[0]:04X}:{vp[1]:04X}" if generic
+                   else self._device_id(claim.info))
             out.append(
                 DeviceReading(
-                    id=self._device_id(claim.info),
+                    id=did,
                     name=name,
-                    kind=guess_kind(name) if guess_kind(name) != Kind.UNKNOWN else Kind.MOUSE,
+                    kind=kind,
                     battery=sample.percent,
                     charging=sample.charging,
-                    source="vendor",
-                    vendor=hidio.brand_name(claim.info) or claim.protocol.brand,
-                    connected=connected,
+                    source="hid" if generic else "vendor",
+                    vendor=sample.brand or hidio.brand_name(claim.info) or claim.protocol.brand,
+                    connected=read_ok and bool(sample.extra.get("online", True)),
                     extra={
                         **sample.extra,
                         "vid_pid": hidio.vid_pid(claim.info),
@@ -589,6 +735,7 @@ class VendorHidProvider(Provider):
                     "device": hidio.describe(info),
                     "protocol": proto.key,
                     "brand": proto.brand,
+                    "generic": proto is GENERIC_PROTOCOL,
                 }
             )
         claimed = [
@@ -607,7 +754,7 @@ class VendorHidProvider(Provider):
         ]
         return {
             "available": hidio.available(),
-            "protocols": [p.key for p in PROTOCOLS],
+            "protocols": [p.key for p in PROTOCOLS] + [GENERIC_PROTOCOL.key],
             "hid_devices": inventory,
             "candidates": candidates,
             "claimed": claimed,

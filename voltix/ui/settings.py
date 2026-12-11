@@ -193,7 +193,7 @@ class SettingsPage(QWidget):
             SettingRow(
                 palette,
                 "其它品牌支持",
-                "雷蛇 / 雷柏 / HyperX / VAXEE 等 2.4G 接收器，只发只读查询",
+                "VK / 雷蛇 / 雷柏等 2.4G 接收器；其它 HID 键鼠也显示为未知电量",
                 sw_vendor,
             )
         )

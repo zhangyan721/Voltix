@@ -9,7 +9,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
-    ['run.pyw'],
+    ['E:/软件开发/IdeaWork/Voltix--github/run.pyw'],
     pathex=[],
     binaries=binaries,
     datas=datas,
@@ -39,7 +39,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets/voltix.ico'],
+    icon=['E:/软件开发/IdeaWork/Voltix--github/assets/voltix.ico'],
 )
 coll = COLLECT(
     exe,

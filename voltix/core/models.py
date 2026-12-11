@@ -55,6 +55,7 @@ SOURCE_LABEL = {
     "classic": "蓝牙经典",
     "hidpp": "无线接收器",
     "vendor": "品牌协议",
+    "hid": "HID 设备",
     "usb": "USB",
     "system": "系统",
     "demo": "演示",
@@ -222,6 +223,7 @@ def guess_kind(name: str) -> Kind:
                 "ultralight", "skoll", "hsk", "magic mouse", "arc mouse", "precision mouse",
                 "sculpt", "vertical", "anywhere", "vt3", "vt9", "vt1", "mt760",
                 "a950", "a900", "em901", "aj139", "m618", "g304x", "dragonfly",
+                "vk m5", "vk m3",
             ),
         ),
         (Kind.KEYBOARD, (
@@ -229,6 +231,7 @@ def guess_kind(name: str) -> Kind:
             "craft", "mx keys", "nuphy", "iqunix", "akko", "ducky", "hhkb", "wooting",
             "g915", "blackwidow", "huntsman", "k70", "k65", "apex pro", "magic keyboard",
             "n87", "s99", "v98", "neon75", "neon68", "闪75",
+            "vk 87", "vk 99",
         )),
         (Kind.HEADSET, ("headset", "headphone", "earbud", "airpod", "buds", "耳机", "耳麦",
                         "wh-1000", "qc", "freebuds", "soundcore", "maxwell", "siren")),
