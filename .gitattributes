@@ -1,0 +1,28 @@
+# 统一换行符：仓库内一律 LF，检出时按平台转换
+* text=auto eol=lf
+
+# Windows 批处理必须保持 CRLF，否则 cmd 解析会出问题
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.nsi text eol=crlf
+*.nsh text eol=crlf
+
+# 二进制资源不做换行转换
+*.png binary
+*.ico binary
+*.bmp binary
+*.jpg binary
+*.exe binary
+*.dll binary
+*.pyd binary
+*.docx binary
+*.db binary
+
+# 语言统计时排除第三方与产物
+dist/** linguist-vendored
+build_tmp/** linguist-vendored
+assets/** linguist-documentation
+
+# 文档按 Markdown 渲染
+*.md text diff=markdown
